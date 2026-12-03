@@ -1,20 +1,26 @@
 use std::{
-    collections::HashMap,
     fmt,
     future::Future,
     pin::Pin,
+    sync::LazyLock,
     time::{Duration, SystemTime},
 };
 
 use anyhow::{anyhow, bail, ensure};
-use serde::Deserialize;
-use serde_json::{self as json, json};
+use rand::Rng;
+use reqwest::{
+    Url,
+    header::{self, HeaderMap, HeaderValue},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json as json;
 use spdlog::critical;
-use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
 
-use super::super::{Response, bilibili_request_builder, upgrade_to_https};
+use super::super::{Response, upgrade_to_https, wbi::Wbi};
 use crate::{
     config::{Accessor, Validator},
+    helper,
     platform::{PlatformMetadata, PlatformTrait, PlatformTraitStatic},
     source::{
         FetcherTrait, LiveStatus, LiveStatusKind, Status, StatusKind, StatusSource,
@@ -39,29 +45,56 @@ impl fmt::Display for ConfigParams {
     }
 }
 
-const BILIBILI_LIVE_API: &str =
-    "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids";
+// The room info API and the way of requesting it (WBI signature and headers)
+// are kept the same as BililiveRecorder. Requests with other headers (e.g. our
+// own user agent) are rejected by bilibili risk control with code -352.
+//
+// https://github.com/BililiveRecorder/BililiveRecorder/blob/7c223ae0ca32fe96201d18b6558ad066f8082844/BililiveRecorder.Core/Api/Http/HttpApiClient.cs
+const LIVE_API_HOST: &str = "https://api.live.bilibili.com";
+const HTTP_HEADER_ACCEPT: &str = "application/json, text/javascript, */*; q=0.01";
+const HTTP_HEADER_ACCEPT_LANGUAGE: &str = "zh-CN";
+const HTTP_HEADER_REFERER: &str = "https://live.bilibili.com/";
+const HTTP_HEADER_ORIGIN: &str = "https://live.bilibili.com";
+const HTTP_HEADER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0";
 
-enum RoomData {
-    Normal(ResponseDataRoom),
-    Banned,
+static WBI: Wbi = Wbi::new();
+static BUVID3: LazyLock<String> = LazyLock::new(generate_buvid3);
+
+#[derive(Debug, Deserialize)]
+struct ResponseDataRoomInfoOld {
+    roomid: u64, // 0 if the user has no live room
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct ResponseDataRoom {
-    title: String,
-    room_id: u64,
-    #[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct ResponseDataInfoByRoom {
+    room_info: ResponseDataRoomInfo,
+    anchor_info: ResponseDataAnchorInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponseDataRoomInfo {
     uid: u64,
-    live_time: u64,   // Unix timestamp
-    live_status: u64, // 0: offline, 1: online, 2: replay
+    room_id: u64,
+    title: String,
+    cover: String,        // Empty for no cover (not yet updated)
+    live_status: u64,     // 0: offline, 1: online, 2: replay
+    live_start_time: u64, // Unix timestamp, 0 if not online
+    lock_status: u64,     // 0: normal, 1: locked (banned)
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponseDataAnchorInfo {
+    base_info: ResponseDataAnchorBaseInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponseDataAnchorBaseInfo {
     uname: String,
-    cover_from_user: String, // Empty for no cover (not yet updated)
 }
 
 pub struct Fetcher {
     params: Accessor<ConfigParams>,
-    room_data_cache: Mutex<Option<ResponseDataRoom>>,
+    room_id: OnceCell<u64>,
 }
 
 impl PlatformTraitStatic for Fetcher {
@@ -88,59 +121,63 @@ impl Fetcher {
     pub fn new(params: Accessor<ConfigParams>) -> Self {
         Self {
             params,
-            room_data_cache: Mutex::new(None),
+            room_id: OnceCell::new(),
         }
     }
 
     async fn fetch_status_impl(&self) -> anyhow::Result<Status> {
-        let data = fetch_live_info(self.params.user_id).await?;
+        // The room ID of a user never changes, so only fetch it once
+        let room_id = *self
+            .room_id
+            .get_or_try_init(|| fetch_room_id(self.params.user_id))
+            .await
+            .map_err(|err| anyhow!("failed to fetch room id: {err}"))?;
 
-        let mut cache = self.room_data_cache.lock().await;
-        let status = match data {
-            RoomData::Normal(data) => {
-                *cache = Some(data.clone());
-                self.room_data_into_status(data, false)
-            }
-            RoomData::Banned => {
-                if let Some(data) = &*cache {
-                    self.room_data_into_status(data.clone(), true)
-                } else {
-                    Status::empty()
-                }
-            }
-        };
-        Ok(status)
+        let data = fetch_room_info(room_id).await?;
+        ensure!(
+            data.room_info.uid == self.params.user_id,
+            "UNEXPECTED! room '{room_id}' belongs to another user '{}'",
+            data.room_info.uid
+        );
+        Ok(self.room_data_into_status(data))
     }
 
-    fn room_data_into_status(&self, data: ResponseDataRoom, is_banned: bool) -> Status {
+    fn room_data_into_status(&self, data: ResponseDataInfoByRoom) -> Status {
+        let ResponseDataInfoByRoom {
+            room_info: room,
+            anchor_info,
+        } = data;
+        let uname = anchor_info.base_info.uname;
+
         Status::new(
             StatusKind::Live(LiveStatus {
-                kind: match (is_banned, data.live_status) {
-                    (true, _) => LiveStatusKind::Banned,
-                    (false, 0 | 2) => LiveStatusKind::Offline,
-                    (false, 1) => LiveStatusKind::Online {
-                        start_time: (data.live_time != 0)
-                            .then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(data.live_time)),
+                kind: match (room.lock_status, room.live_status) {
+                    (1, _) => LiveStatusKind::Banned,
+                    (0, 0 | 2) => LiveStatusKind::Offline,
+                    (0, 1) => LiveStatusKind::Online {
+                        start_time: (room.live_start_time != 0).then(|| {
+                            SystemTime::UNIX_EPOCH + Duration::from_secs(room.live_start_time)
+                        }),
                     },
-                    (false, _) => {
-                        critical!("unexpected live status", kv: { is_banned, data:? });
+                    _ => {
+                        critical!("unexpected live status", kv: { room:? });
                         LiveStatusKind::Offline
                     }
                 },
-                title: data.title,
-                streamer_name: data.uname.clone(),
-                cover_image_url: if !data.cover_from_user.is_empty() {
-                    upgrade_to_https(&data.cover_from_user)
+                title: room.title,
+                streamer_name: uname.clone(),
+                cover_image_url: if !room.cover.is_empty() {
+                    upgrade_to_https(&room.cover)
                 } else {
                     "https://i1.hdslb.com/bfs/static/blive/live-assets/common/images/no-cover.png"
                         .into()
                 },
-                live_url: format!("https://live.bilibili.com/{}", data.room_id),
+                live_url: format!("https://live.bilibili.com/{}", room.room_id),
             }),
             StatusSource {
                 platform: self.metadata(),
                 user: Some(StatusSourceUser {
-                    display_name: data.uname,
+                    display_name: uname,
                     profile_url: format!("https://space.bilibili.com/{}", self.params.user_id),
                 }),
             },
@@ -148,12 +185,62 @@ impl Fetcher {
     }
 }
 
-async fn fetch_live_info(user_id: u64) -> anyhow::Result<RoomData> {
-    let body = json!({ "uids": [user_id] });
+fn live_request_client() -> anyhow::Result<reqwest::Client> {
+    helper::reqwest_client_with(|builder| {
+        builder.default_headers(HeaderMap::from_iter([
+            (header::ACCEPT, HeaderValue::from_static(HTTP_HEADER_ACCEPT)),
+            (
+                header::ACCEPT_LANGUAGE,
+                HeaderValue::from_static(HTTP_HEADER_ACCEPT_LANGUAGE),
+            ),
+            (header::ORIGIN, HeaderValue::from_static(HTTP_HEADER_ORIGIN)),
+            (
+                header::REFERER,
+                HeaderValue::from_static(HTTP_HEADER_REFERER),
+            ),
+            (
+                header::USER_AGENT,
+                HeaderValue::from_static(HTTP_HEADER_USER_AGENT),
+            ),
+            (
+                header::COOKIE,
+                HeaderValue::from_str(&format!("buvid3={}", *BUVID3)).unwrap(),
+            ),
+        ]))
+    })
+}
 
-    let resp = bilibili_request_builder()?
-        .post(BILIBILI_LIVE_API)
-        .json(&body)
+// Ported from BililiveRecorder `Buvid.GenerateLocalId`, used when no cookie is
+// configured
+fn generate_buvid3() -> String {
+    let mut rng = rand::rng();
+    let mut hex = |len: usize| {
+        (0..len)
+            .map(|_| {
+                char::from_digit(rng.random_range(0..16), 16)
+                    .unwrap()
+                    .to_ascii_uppercase()
+            })
+            .collect::<String>()
+    };
+    let millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    format!(
+        "{}-{}-{}-{}-{}{:05}infoc",
+        hex(8),
+        hex(4),
+        hex(4),
+        hex(4),
+        hex(12),
+        millis % 100000
+    )
+}
+
+async fn fetch_api<T: DeserializeOwned>(client: &reqwest::Client, url: Url) -> anyhow::Result<T> {
+    let resp = client
+        .get(url)
         .send()
         .await
         .map_err(|err| anyhow!("failed to send request: {err}"))?;
@@ -167,45 +254,59 @@ async fn fetch_live_info(user_id: u64) -> anyhow::Result<RoomData> {
         .text()
         .await
         .map_err(|err| anyhow!("failed to obtain text from response: {err}"))?;
-    let json: json::Value = json::from_str(&text)
-        .map_err(|err| anyhow!("failed to deserialize response to json value: {err}"))?;
+    // Check the code first, as `data` may be in a different shape on error
+    let resp: Response<json::Value> = json::from_str(&text)
+        .map_err(|err| anyhow!("failed to deserialize response: {err}, response '{text}'"))?;
+    ensure!(resp.code == 0, "response contains error, response '{text}'");
 
-    // If the room is banned, the `data` field will be an empty array instead of an
-    // object
-    let is_banned = json
-        .get("data")
-        .and_then(|data| data.as_array())
-        .is_some_and(|data| data.is_empty());
-    ensure!(
-        !is_banned,
-        "data field is empty, the room may be banned or upstream network unstable"
-    );
-    // if is_banned {
-    //     return Ok(RoomData::Banned);
-    // }
+    let data = resp
+        .data
+        .ok_or_else(|| anyhow!("response contains no data, response '{text}'"))?;
+    json::from_value(data)
+        .map_err(|err| anyhow!("failed to deserialize response data: {err}, response '{text}'"))
+}
 
-    let resp: Response<HashMap<String, ResponseDataRoom>> =
-        json::from_str(&text).map_err(|err| anyhow!("failed to deserialize response: {err}"))?;
-    if resp.code != 0 {
-        bail!("response contains error, response '{text}'");
-    }
+// BililiveRecorder works with room IDs directly, this API is only used to look
+// up the room ID of a user
+async fn fetch_room_id(user_id: u64) -> anyhow::Result<u64> {
+    let url = Url::parse(&format!(
+        "{LIVE_API_HOST}/room/v1/Room/getRoomInfoOld?mid={user_id}"
+    ))?;
+    let data: ResponseDataRoomInfoOld = fetch_api(&live_request_client()?, url).await?;
+    ensure!(data.roomid != 0, "user '{user_id}' has no live room");
+    Ok(data.roomid)
+}
 
-    resp.data
-        .unwrap()
-        .into_values()
-        .next()
-        .ok_or_else(|| {
-            anyhow!("UNEXPECTED! response with unexpected data array, response '{text}'")
-        })
-        .map(RoomData::Normal)
+async fn fetch_room_info(room_id: u64) -> anyhow::Result<ResponseDataInfoByRoom> {
+    let client = live_request_client()?;
+    let mut url = Url::parse(&format!(
+        "{LIVE_API_HOST}/xlive/web-room/v1/index/getInfoByRoom?room_id={room_id}&web_location=444.8"
+    ))?;
+    WBI.sign(&client, &mut url)
+        .await
+        .map_err(|err| anyhow!("failed to sign request with WBI: {err}"))?;
+    fetch_api(&client, url).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn buvid3() {
+        let buvid3 = generate_buvid3();
+        assert_eq!(buvid3.len(), 46);
+        assert!(buvid3.ends_with("infoc"));
+    }
+
     #[tokio::test]
     async fn deser() {
-        fetch_live_info(9617619).await.unwrap();
+        let room_id = fetch_room_id(9617619).await.unwrap();
+        assert_eq!(room_id, 5440);
+        let data = fetch_room_info(room_id).await.unwrap();
+        assert_eq!(data.room_info.uid, 9617619);
+        assert_eq!(data.room_info.room_id, room_id);
+
+        assert!(fetch_room_id(99999999999).await.is_err());
     }
 }

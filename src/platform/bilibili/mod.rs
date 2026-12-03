@@ -1,4 +1,5 @@
 pub mod source;
+mod wbi;
 
 use std::borrow::Cow;
 
