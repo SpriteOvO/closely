@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, ensure};
 use serde::Deserialize;
 use serde_json::{self as json, json};
 use spdlog::critical;
@@ -176,9 +176,13 @@ async fn fetch_live_info(user_id: u64) -> anyhow::Result<RoomData> {
         .get("data")
         .and_then(|data| data.as_array())
         .is_some_and(|data| data.is_empty());
-    if is_banned {
-        return Ok(RoomData::Banned);
-    }
+    ensure!(
+        !is_banned,
+        "data field is empty, the room may be banned or upstream network unstable"
+    );
+    // if is_banned {
+    //     return Ok(RoomData::Banned);
+    // }
 
     let resp: Response<HashMap<String, ResponseDataRoom>> =
         json::from_str(&text).map_err(|err| anyhow!("failed to deserialize response: {err}"))?;
